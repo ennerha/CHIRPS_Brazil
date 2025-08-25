@@ -1,204 +1,234 @@
-# Install rasterio and its dependencies in Google Colab
-!pip install rasterio
+# ===================== MAPAS INTERATIVOS CHIRPS =====================
+import folium
+import rasterio
+import numpy as np
+from rasterio.warp import calculate_default_transform, reproject, Resampling
+from rasterio.plot import show
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+import base64
+from io import BytesIO
 
-# ===================== COMPLETE CHIRPS EXPORT CODE =====================
-import os, time, shutil, numpy as np, matplotlib.pyplot as plt, rasterio
-from google.colab import drive
-import ee
+# Instalar folium se necessário
+try:
+    import folium
+    print("✅ Folium disponível")
+except ImportError:
+    print("📦 Instalando folium...")
+    !pip install folium
+    import folium
 
-# ============================
-# EARTH ENGINE INIT (com project)
-# ============================
-EE_PROJECT = "ee-enneralcantarabariri"   # <-- seu projeto
+# Arquivos GeoTIFF gerados anteriormente
+files = {
+    "Média 2024": "/content/CHIRPS_mean_2024_mm_per_day.tif",
+    "Média Referência (1981-2024)": "/content/CHIRPS_mean_ref_1981_2024_mm_per_day.tif", 
+    "Anomalia Absoluta": "/content/CHIRPS_anom_abs_2024_mm_per_day.tif",
+    "Anomalia Percentual": "/content/CHIRPS_anom_pct_2024_percent.tif"
+}
 
-def ee_init(project=EE_PROJECT):
-    try:
-        ee.Initialize(project=project)
-        print("EE ok:", project)
-        return
-    except Exception as e:
-        print("Primeira tentativa falhou:", e)
+def reproject_to_wgs84(src_path, dst_crs='EPSG:4326'):
+    """Reprojeta o raster para WGS84 se necessário"""
+    with rasterio.open(src_path) as src:
+        if src.crs.to_string() == dst_crs:
+            return src_path, src.read(1), src.bounds
+        
+        # Calcular transformação para WGS84
+        transform, width, height = calculate_default_transform(
+            src.crs, dst_crs, src.width, src.height, *src.bounds
+        )
+        
+        # Criar array reprojetado
+        kwargs = src.meta.copy()
+        kwargs.update({
+            'crs': dst_crs,
+            'transform': transform,
+            'width': width,
+            'height': height
+        })
+        
+        # Reprojetar dados
+        data_reprojected = np.empty((height, width), dtype=src.dtypes[0])
+        reproject(
+            source=src.read(1),
+            destination=data_reprojected,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=transform,
+            dst_crs=dst_crs,
+            resampling=Resampling.bilinear
+        )
+        
+        # Calcular bounds em WGS84
+        from rasterio.transform import array_bounds
+        bounds = array_bounds(height, width, transform)
+        
+        return None, data_reprojected, bounds
 
-    # Tenta fluxo de autenticação
-    try:
-        import geemap
-        geemap.ee_initialize(project=project)
-        print("EE ok (geemap):", project)
-        return
-    except Exception as e:
-        print("geemap falhou, tentando fluxo nativo:", e)
+def create_colorbar_image(vmin, vmax, colormap, label):
+    """Cria imagem da barra de cores para o mapa"""
+    fig, ax = plt.subplots(figsize=(6, 0.5))
+    
+    # Criar gradiente
+    gradient = np.linspace(vmin, vmax, 256).reshape(1, -1)
+    ax.imshow(gradient, aspect='auto', cmap=colormap)
+    ax.set_xlim(0, 255)
+    ax.set_yticks([])
+    
+    # Configurar ticks
+    positions = [0, 64, 128, 192, 255]
+    values = np.linspace(vmin, vmax, 5)
+    ax.set_xticks(positions)
+    ax.set_xticklabels([f'{v:.1f}' for v in values])
+    ax.set_title(label, fontsize=12, pad=10)
+    
+    # Converter para base64
+    buffer = BytesIO()
+    plt.savefig(buffer, format='png', bbox_inches='tight', dpi=100, 
+                facecolor='white', edgecolor='none')
+    plt.close()
+    
+    buffer.seek(0)
+    img_base64 = base64.b64encode(buffer.read()).decode()
+    return f"data:image/png;base64,{img_base64}"
 
-    # Fallback nativo (abre URL para login)
-    ee.Authenticate()           # siga o link, cole o token
-    ee.Initialize(project=project)
-    print("EE ok (native):", project)
+def create_raster_overlay(data, bounds, colormap, vmin, vmax, opacity=0.7):
+    """Cria overlay raster para folium"""
+    # Normalizar dados para 0-1
+    data_norm = np.clip((data - vmin) / (vmax - vmin), 0, 1)
+    
+    # Aplicar colormap
+    cmap = plt.cm.get_cmap(colormap)
+    colored_data = cmap(data_norm)
+    
+    # Converter para RGB (sem alpha)
+    rgb_data = (colored_data[:, :, :3] * 255).astype(np.uint8)
+    
+    # Criar máscara para valores válidos
+    mask = np.isfinite(data)
+    alpha = np.where(mask, int(opacity * 255), 0).astype(np.uint8)
+    
+    # Adicionar canal alpha
+    rgba_data = np.dstack([rgb_data, alpha])
+    
+    return rgba_data, bounds
 
-ee_init()
-
-# ===================== 1) CREATE VARIABLES =====================
-print("🔧 Criando variáveis CHIRPS...")
-
-# Definir a região do Brasil
-br_geom = ee.Geometry.Polygon([
-    [[-74.0, 5.3], [-34.0, 5.3], [-34.0, -33.8], [-74.0, -33.8], [-74.0, 5.3]]
-])
-
-# Coleção CHIRPS
-chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-
-# Filtros de data
-date_start_2024 = "2024-01-01"
-date_end_2024 = "2024-12-31"
-date_start_ref = "1981-01-01"
-date_end_ref = "2024-12-31"
-
-# Média de 2024
-chirps_2024 = chirps.filterDate(date_start_2024, date_end_2024).filterBounds(br_geom)
-mean_2024 = chirps_2024.mean().clip(br_geom)
-
-# Média de referência (1981-2024)
-chirps_ref = chirps.filterDate(date_start_ref, date_end_ref).filterBounds(br_geom)
-mean_ref = chirps_ref.mean().clip(br_geom)
-
-# Anomalias
-anom_abs = mean_2024.subtract(mean_ref)  # Anomalia absoluta
-anom_pct = mean_2024.subtract(mean_ref).divide(mean_ref).multiply(100)  # Anomalia percentual
-
-print("✅ Variáveis CHIRPS criadas com sucesso!")
-
-# ===================== 2) EXPORT SETUP =====================
-# Arquivos de saída locais
-OUT_MEAN2024 = "/content/CHIRPS_mean_2024_mm_per_day.tif"
-OUT_MEANREF  = "/content/CHIRPS_mean_ref_1981_2024_mm_per_day.tif"
-OUT_ANOMABS  = "/content/CHIRPS_anom_abs_2024_mm_per_day.tif"
-OUT_ANOMPCT  = "/content/CHIRPS_anom_pct_2024_percent.tif"
-
-PNG_MEAN = "/content/preview_CHIRPS_mean2024.png"
-PNG_ANOM = "/content/preview_CHIRPS_anom_abs_2024.png"
-VMIN_MEAN, VMAX_MEAN = 0, 15
-VMIN_ANOM, VMAX_ANOM = -5, 5
-
-# Parâmetros de export
-CRS_EXPORT = "EPSG:3857"
-SCALE_TRIES_M = [6000, 8000, 10000, 12000, 16000]  # 6→8→10→12→16 km
-MAX_PIXELS = 1e13
-DRIVE_FOLDER = "GEE_CHIRPS_LOCAL"
-
-def log(x): print(x, flush=True)
-
-# ===================== 3) EXPORT FUNCTIONS =====================
-def submit_export_to_drive(img, desc, file_prefix, region_geom, scale_m):
-    task = ee.batch.Export.image.toDrive(
-        image=img.unmask(0),
-        description=f"{desc}_s{scale_m}",
-        folder=DRIVE_FOLDER,
-        fileNamePrefix=file_prefix,
-        region=region_geom,
-        crs=CRS_EXPORT,
-        scale=scale_m,
-        maxPixels=MAX_PIXELS,
-        fileFormat='GeoTIFF'
+def create_interactive_map():
+    """Cria mapa interativo com todos os layers CHIRPS"""
+    
+    # Centro do Brasil
+    center_lat, center_lon = -15.0, -55.0
+    
+    # Criar mapa base
+    m = folium.Map(
+        location=[center_lat, center_lon],
+        zoom_start=4,
+        tiles=None  # Não adicionar tiles padrão ainda
     )
-    task.start()
-    return task
+    
+    # Adicionar diferentes bases
+    folium.TileLayer('OpenStreetMap', name='OpenStreetMap').add_to(m)
+    folium.TileLayer('CartoDB Positron', name='CartoDB Light').add_to(m)
+    folium.TileLayer('CartoDB Dark_Matter', name='CartoDB Dark').add_to(m)
+    
+    # Adicionar tiles de satélite
+    satellite = folium.TileLayer(
+        tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        attr='Esri',
+        name='Satélite (Esri)',
+        overlay=False,
+        control=True
+    )
+    satellite.add_to(m)
+    
+    # Configurações para cada layer
+    layer_configs = {
+        "Média 2024": {"colormap": "Blues", "vmin": 0, "vmax": 12, "opacity": 0.7},
+        "Média Referência (1981-2024)": {"colormap": "Blues", "vmin": 0, "vmax": 12, "opacity": 0.7},
+        "Anomalia Absoluta": {"colormap": "RdBu_r", "vmin": -4, "vmax": 4, "opacity": 0.8},
+        "Anomalia Percentual": {"colormap": "RdYlBu_r", "vmin": -100, "vmax": 100, "opacity": 0.8}
+    }
+    
+    # Adicionar layers de dados
+    for name, filepath in files.items():
+        if not os.path.exists(filepath):
+            print(f"⚠️ Arquivo não encontrado: {filepath}")
+            continue
+            
+        print(f"📊 Processando: {name}")
+        
+        try:
+            # Ler e reprojetar dados
+            _, data, bounds = reproject_to_wgs84(filepath)
+            
+            # Configurações do layer
+            config = layer_configs[name]
+            
+            # Criar overlay
+            rgba_data, bounds = create_raster_overlay(
+                data, bounds, config["colormap"], 
+                config["vmin"], config["vmax"], config["opacity"]
+            )
+            
+            # Adicionar ao mapa como ImageOverlay
+            folium.raster_layers.ImageOverlay(
+                image=rgba_data,
+                bounds=[[bounds[1], bounds[0]], [bounds[3], bounds[2]]], # [[south, west], [north, east]]
+                name=name,
+                opacity=config["opacity"],
+                interactive=True,
+                cross_origin=False,
+                show=True if name == "Anomalia Absoluta" else False  # Mostrar anomalia por padrão
+            ).add_to(m)
+            
+            print(f"✅ Layer adicionado: {name}")
+            
+        except Exception as e:
+            print(f"❌ Erro ao processar {name}: {e}")
+            continue
+    
+    # Adicionar controle de layers
+    folium.LayerControl(position='topright', collapsed=False).add_to(m)
+    
+    # Adicionar legenda
+    legend_html = '''
+    <div style="position: fixed; 
+                bottom: 50px; left: 50px; width: 300px; height: 140px; 
+                background-color: white; border:2px solid grey; z-index:9999; 
+                font-size:14px; padding: 10px">
+    <h4>Legenda CHIRPS</h4>
+    <p><b>Azul:</b> Maior precipitação<br>
+    <b>Vermelho:</b> Menor precipitação<br>
+    <b>Anomalias:</b> Vermelho = déficit, Azul = excesso</p>
+    <p><small>Use o controle de layers (canto superior direito) para alternar entre visualizações</small></p>
+    </div>
+    '''
+    m.get_root().html.add_child(folium.Element(legend_html))
+    
+    # Adicionar informações no mapa
+    folium.Marker(
+        location=[center_lat, center_lon],
+        popup=folium.Popup("""
+        <b>Análise CHIRPS 2024</b><br>
+        📅 Período: Janeiro-Dezembro 2024<br>
+        📊 Referência: 1981-2024<br>
+        🌧️ Dados: mm/dia<br>
+        🗺️ Base: OpenStreetMap
+        """, max_width=200),
+        icon=folium.Icon(color='green', icon='info-sign')
+    ).add_to(m)
+    
+    return m
 
-def wait_tasks(tasks, timeout_minutes=120):
-    start = time.time()
-    while True:
-        states = []
-        all_done = True
-        for name, task in tasks.items():
-            st = task.status()
-            state = st.get('state', 'UNKNOWN')
-            states.append(f"{name}:{state}")
-            if state not in ("COMPLETED", "FAILED", "CANCELLED"):
-                all_done = False
-        log("   " + " | ".join(states))
-        if all_done or (time.time()-start) > timeout_minutes*60:
-            break
-        time.sleep(20)
-    ok = True
-    for name, task in tasks.items():
-        st = task.status()
-        if st.get('state') != 'COMPLETED':
-            ok = False
-            log(f"   ❌ {name}: {st.get('state')} — {st.get('error_message')}")
-        else:
-            log(f"   ✅ {name}: COMPLETED")
-    return ok
+# Criar o mapa
+print("🗺️ Criando mapa interativo...")
+mapa_chirps = create_interactive_map()
 
-def run_exports_with_fallbacks(products, region_geom):
-    for sc in SCALE_TRIES_M:
-        log(f"\n🟦 Tentando exportar todos com scale={sc} m (WebMercator)")
-        tasks = {
-            desc: submit_export_to_drive(img, desc, prefix, region_geom, sc)
-            for (img, desc, prefix) in products
-        }
-        if wait_tasks(tasks, timeout_minutes=120):
-            return sc
-        else:
-            log("⚠️ Vou tentar com pixel maior...")
-    return None
+# Salvar o mapa
+map_path = "/content/mapa_chirps_interativo.html"
+mapa_chirps.save(map_path)
 
-# ===================== 4) RUN EXPORTS =====================
-products = [
-    (mean_2024, "MEAN_2024", "CHIRPS_mean_2024_mm_per_day"),
-    (mean_ref,  "MEAN_REF_1981_2024", "CHIRPS_mean_ref_1981_2024_mm_per_day"),
-    (anom_abs,  "ANOM_ABS_2024", "CHIRPS_anom_abs_2024_mm_per_day"),
-    (anom_pct,  "ANOM_PCT_2024", "CHIRPS_anom_pct_2024_percent"),
-]
+print(f"✅ Mapa salvo em: {map_path}")
+print("🌐 Para visualizar, execute: mapa_chirps")
 
-log("🚀 Iniciando exports...")
-best_scale = run_exports_with_fallbacks(products, br_geom)
-if best_scale is None:
-    raise RuntimeError("Todos os exports falharam, mesmo com fallbacks de escala.")
-
-# ===================== 5) COPY FROM DRIVE =====================
-drive.mount('/content/drive', force_remount=True)
-drive_folder = f"/content/drive/MyDrive/{DRIVE_FOLDER}"
-assert os.path.exists(drive_folder), f"Pasta no Drive não encontrada: {drive_folder}"
-
-def copy_by_prefix(prefix, dst):
-    cand = [f for f in os.listdir(drive_folder) if f.startswith(prefix) and f.lower().endswith(".tif")]
-    if not cand:
-        log(f"⚠️ Não achei no Drive: {prefix}*.tif")
-        return False
-    src = os.path.join(drive_folder, cand[0])
-    shutil.copy2(src, dst)
-    log(f"✅ Copiado p/ local: {dst}")
-    return True
-
-ok1 = copy_by_prefix("CHIRPS_mean_2024_mm_per_day", OUT_MEAN2024)
-ok2 = copy_by_prefix("CHIRPS_mean_ref_1981_2024_mm_per_day", OUT_MEANREF)
-ok3 = copy_by_prefix("CHIRPS_anom_abs_2024_mm_per_day", OUT_ANOMABS)
-ok4 = copy_by_prefix("CHIRPS_anom_pct_2024_percent", OUT_ANOMPCT)
-
-log("\n📦 Checagem final (GeoTIFFs):")
-for p in [OUT_MEAN2024, OUT_MEANREF, OUT_ANOMABS, OUT_ANOMPCT]:
-    print("   •", os.path.exists(p), "|", p)
-
-# ===================== 6) CREATE PREVIEW PNGS =====================
-def save_png(in_tif, out_png, vmin=None, vmax=None, cmap="viridis"):
-    if not os.path.exists(in_tif):
-        log(f"⚠️ PNG pulado: {in_tif} não existe.")
-        return
-    with rasterio.open(in_tif) as src:
-        arr = src.read(1).astype(np.float32)
-        arr[~np.isfinite(arr)] = np.nan
-        plt.figure(figsize=(10,8))
-        im = plt.imshow(arr, vmin=vmin, vmax=vmax, cmap=cmap, origin="upper")
-        plt.colorbar(im, shrink=0.8, label=os.path.basename(in_tif))
-        plt.axis("off")
-        plt.tight_layout()
-        plt.savefig(out_png, dpi=200)
-        plt.close()
-    log(f"✅ PNG salvo: {out_png}")
-
-save_png(OUT_MEAN2024, PNG_MEAN, vmin=VMIN_MEAN, vmax=VMAX_MEAN, cmap="Blues")
-save_png(OUT_ANOMABS,  PNG_ANOM, vmin=VMIN_ANOM, vmax=VMAX_ANOM, cmap="RdBu_r")
-
-log("\n📦 Checagem final (PNGs):")
-for p in [PNG_MEAN, PNG_ANOM]:
-    print("   •", os.path.exists(p), "|", p)
-
-log("\n🎉 Processamento completo!")
+# Mostrar o mapa
+mapa_chirps
